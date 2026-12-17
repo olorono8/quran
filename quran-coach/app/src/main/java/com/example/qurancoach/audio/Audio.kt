@@ -51,7 +51,8 @@ class AudioCapture {
                 if (got == chunk) trySend(FloatArray(chunk) { pcm[it] / 32768f })
             }
         }
-        awaitClose { reader.cancel(); rec.stop(); rec.release() }
+        reader.invokeOnCompletion { rec.release() } // only after read() has returned
+        awaitClose { reader.cancel(); rec.stop() }
     }.buffer(Channel.UNLIMITED) // never drop audio while the model is busy
 }
 
@@ -60,21 +61,24 @@ class AudioCapture {
  * Replace with a Quran-aware segmenter later (generic VADs can mis-handle long madd / sakt pauses).
  */
 class PhraseSegmenter(
-    private val speechRms: Float = 0.015f, // tune per device / add AGC
+    private val minRms: Float = 0.006f,
     private val endSilenceMs: Int = 700,
-    private val maxPhraseMs: Int = 20_000, // model limit is 30 s
+    private val maxPhraseMs: Int = 28_000, // model limit is 30 s
 ) {
     enum class Event { IDLE, START, SPEECH, END }
 
     private var inSpeech = false
     private var silenceMs = 0
     private var phraseMs = 0
+    private var floor = 0.003f // background noise estimate: drops at once, rises slowly
 
     fun push(chunk: FloatArray): Event {
         val ms = chunk.size * 1000 / SAMPLE_RATE
         var acc = 0.0
         for (x in chunk) acc += x * x
-        val voiced = sqrt(acc / chunk.size).toFloat() > speechRms
+        val rms = sqrt(acc / chunk.size).toFloat()
+        floor = if (rms < floor) rms else floor * 1.01f + 0.00001f
+        val voiced = rms > (floor * 3f).coerceIn(minRms, 0.05f)
         if (!inSpeech) {
             if (!voiced) return Event.IDLE
             inSpeech = true; silenceMs = 0; phraseMs = ms
@@ -82,7 +86,7 @@ class PhraseSegmenter(
         }
         phraseMs += ms
         silenceMs = if (voiced) 0 else silenceMs + ms
-        if (silenceMs >= endSilenceMs || phraseMs >= maxPhraseMs) {
+        if (silenceMs >= (if (phraseMs > 15_000) 300 else endSilenceMs) || phraseMs >= maxPhraseMs) {
             inSpeech = false
             return Event.END
         }

@@ -1,6 +1,7 @@
 package com.example.qurancoach.engine
 
 import com.example.qurancoach.align.Evaluation
+import com.example.qurancoach.align.Mode
 import com.example.qurancoach.align.WordResult
 import com.example.qurancoach.align.WordStatus
 import com.example.qurancoach.align.WordTracker
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.min
 
@@ -53,17 +55,25 @@ class RecitationEngine(
     private var cursor = 0
     private var anchored = false
     private var auto = true
+    private var mode = Mode.TAJWEED
 
     private companion object {
         const val WINDOW_WORDS = 120
         const val LIVE_EVERY_MS = 500
         const val MIN_QUALITY = 0.4f
+        const val LOOK_BACK = 40
+        const val REPEAT_BELOW = 0.8f
+        const val REPEAT_GAIN = 0.15f
         const val DETECT_MIN_CONF = 0.6f
         const val DETECT_MIN_MARGIN = 0.05f
     }
 
-    fun start(scope: CoroutineScope, audio: Flow<FloatArray>, surahNo: Int?, startWord: Int = 0) {
+    fun start(scope: CoroutineScope, audio: Flow<FloatArray>, surahNo: Int?, startWord: Int = 0, newMode: Mode = Mode.TAJWEED) {
+        val previous = job
         stop()
+        job = scope.launch(Dispatchers.Default) {
+        previous?.join() // never let two sessions share the model and cursor
+        mode = newMode
         auto = surahNo == null
         if (surahNo != null) {
             loadSurah(surahNo); cursor = startWord; anchored = true
@@ -71,9 +81,8 @@ class RecitationEngine(
             anchored = false; cursor = 0
         }
         publish(null, if (auto) "Listening… recite any ayah" else "Listening…", listening = true)
-        job = scope.launch(Dispatchers.Default) {
             try {
-                runLoop(audio)
+                runLoop(audio) { isActive }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -87,8 +96,11 @@ class RecitationEngine(
         _state.update { it.copy(listening = false) }
     }
 
-    private suspend fun runLoop(audio: Flow<FloatArray>) {
-        val seg = PhraseSegmenter()
+    private suspend fun runLoop(audio: Flow<FloatArray>, active: () -> Boolean) {
+        val fast = mode == Mode.FAST
+        val seg = PhraseSegmenter(endSilenceMs = if (fast) 500 else 700)
+        val baseMs = if (fast) 300 else LIVE_EVERY_MS
+        var everyMs = baseMs
         val mel = LogMel()
         val preRoll = ArrayDeque<FloatArray>() // keep ~300 ms before speech starts so onsets aren't clipped
         var sinceLiveMs = 0
@@ -108,34 +120,52 @@ class RecitationEngine(
                 PhraseSegmenter.Event.SPEECH -> {
                     mel.append(chunk)
                     sinceLiveMs += CHUNK_MS
-                    if (sinceLiveMs >= LIVE_EVERY_MS) {
+                    if (sinceLiveMs >= everyMs) {
                         sinceLiveMs = 0
-                        mel.snapshot(final = false)?.let { process(it, final = false) }
+                        val t0 = System.nanoTime()
+                        mel.snapshot(final = false)?.let { process(it, false, active) }
+                        // slower phones update less often instead of lagging further behind
+                        everyMs = maxOf(baseMs, ((System.nanoTime() - t0) / 500_000).toInt())
                     }
                 }
                 PhraseSegmenter.Event.END -> {
                     mel.append(chunk)
-                    mel.snapshot(final = true)?.let { process(it, final = true) }
+                    mel.snapshot(final = true)?.let { process(it, true, active) }
                     mel.reset()
                 }
             }
         }
     }
 
-    private fun process(input: MelInput, final: Boolean) {
+    private fun process(input: MelInput, final: Boolean, active: () -> Boolean) {
         val heard = model.hear(input)
+        if (!active()) return // stopped while the model was running
         if (heard.symbols.size < 3) return
 
         if (!anchored && !detect(heard)) {
             publish(null, "Listening… identifying the ayah", listening = true)
             return
         }
-        val window = surah.words.subList(cursor, min(cursor + WINDOW_WORDS, surah.words.size))
-        if (window.isEmpty()) return
-        val ev = WordTracker.evaluate(heard, window, final)
+        if (cursor >= surah.words.size) return
+        // Only compare as much text as could have been said: much less work per update.
+        fun at(start: Int): Evaluation {
+            var end = start
+            var n = 0
+            while (end < min(start + WINDOW_WORDS, surah.words.size) && n < heard.symbols.size * 2 + 30) n += surah.words[end++].syms.size
+            return WordTracker.evaluate(heard, surah.words.subList(start, end), final, mode = mode)
+        }
+        var ev = at(cursor)
+        var from = cursor
+        // Learners repeat and go back: if the cursor fits badly, try earlier starting words.
+        if (ev.quality < REPEAT_BELOW) {
+            for (s in cursor - 1 downTo maxOf(0, cursor - LOOK_BACK)) {
+                val other = at(s)
+                if (other.quality > ev.quality + REPEAT_GAIN) { ev = other; from = s }
+            }
+        }
 
         if (!final) {
-            publish(ev, "", listening = true)
+            publish(ev, "", listening = true, from = from)
             return
         }
         if (ev.reached < 0 || ev.quality < MIN_QUALITY) {
@@ -148,8 +178,8 @@ class RecitationEngine(
             )
             return
         }
-        for (i in 0..ev.reached) committed[cursor + i] = ev.words[i]
-        cursor += ev.reached + 1
+        for (i in 0..ev.reached) committed[from + i] = ev.words[i]
+        cursor = from + ev.reached + 1
         if (cursor >= surah.words.size) {
             publish(null, "End of surah", listening = true)
             cursor = surah.words.size - 1
@@ -175,14 +205,14 @@ class RecitationEngine(
         committed = Array(surah.words.size) { WordResult(WordStatus.PENDING) }
     }
 
-    private fun publish(ev: Evaluation?, msg: String, listening: Boolean) {
+    private fun publish(ev: Evaluation?, msg: String, listening: Boolean, from: Int = cursor) {
         val res = committed.toMutableList()
         if (ev != null) {
             ev.words.forEachIndexed { i, w ->
-                if (w.status != WordStatus.PENDING && cursor + i < res.size) res[cursor + i] = w
+                if (w.status != WordStatus.PENDING && from + i < res.size) res[from + i] = w
             }
         }
-        val shown = if (ev != null && ev.reached >= 0) cursor + ev.reached else cursor
+        val shown = if (ev != null && ev.reached >= 0) from + ev.reached else cursor
         _state.value = UiState(surah.number, res, shown, listening, msg)
     }
 }

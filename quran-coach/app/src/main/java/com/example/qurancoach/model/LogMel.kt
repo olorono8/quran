@@ -102,10 +102,13 @@ class LogMel {
         val base = t * HOP
         val seg = FloatArray(N_FFT) { WINDOW[it] * padded(base + it) }
         val power = FloatArray(N_FREQ)
+        val even = FloatArray(N_FFT / 2) { if (it == 0) 0f else seg[it] + seg[N_FFT - it] }
+        val odd = FloatArray(N_FFT / 2) { if (it == 0) 0f else seg[it] - seg[N_FFT - it] }
         for (k in 0 until N_FREQ) {
-            var re = 0f; var im = 0f
+            var re = seg[0] + if (k % 2 == 0) seg[N_FFT / 2] else -seg[N_FFT / 2]
+            var im = 0f
             val c = COS[k]; val s = SIN[k]
-            for (i in 0 until N_FFT) { re += seg[i] * c[i]; im += seg[i] * s[i] }
+            for (i in 1 until N_FFT / 2) { re += even[i] * c[i]; im += odd[i] * s[i] }
             power[k] = re * re + im * im
         }
         val out = FloatArray(N_MELS)

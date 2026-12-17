@@ -5,7 +5,7 @@ import com.example.qurancoach.align.Align
 import kotlin.math.min
 
 /** One word: display text + the phoneme symbols a correct recitation should produce for it. */
-data class RefWord(val text: String, val syms: List<String>)
+data class RefWord(val text: String, val syms: List<String>, val endsAyah: Boolean = false)
 
 class Surah(
     val number: Int,
@@ -78,7 +78,7 @@ object CorpusLoader {
                     val bar = token.indexOf('|')
                     val text = token.substring(0, bar)
                     val ph = capMadd(splitSyms(token.substring(bar + 1)))
-                    surah.words += RefWord(text, ph)
+                    surah.words += RefWord(text, ph, endsAyah = wi == parts.size - 3)
                     surah.ayahOf += a
                     for (p in ph) { syms += p; wordOfSym += wi }
                 }

@@ -21,6 +21,7 @@ THREE THINGS TO VERIFY against the quran-transcript version you install (I could
 """
 import json
 import sys
+from difflib import SequenceMatcher
 
 from quran_transcript import MoshafAttributes, quran_phonetizer
 
@@ -43,15 +44,19 @@ def split_per_word(words, ph):
     chunks = ph.split(" ")
     if len(chunks) == len(words):  # (3)
         return chunks, True
-    syms = list(ph.replace(" ", ""))
-    total = sum(len(w) for w in words)
-    out, pos, acc = [], 0, 0
-    for w in words:
-        acc += len(w)
-        end = round(len(syms) * acc / total)
-        out.append("".join(syms[pos:end]))
-        pos = end
-    return out, False
+    # Words merged by tajweed: find each boundary by aligning with the words phonetized alone.
+    flat = ph.replace(" ", "")
+    alone = [phonemes_of(w).replace(" ", "") for w in words]
+    ops = SequenceMatcher(None, "".join(alone), flat, autojunk=False).get_opcodes()
+    cuts, pos = [0], 0
+    for a in alone[:-1]:
+        pos += len(a)
+        j = next(min(j1 + pos - i1, j2) for _, i1, i2, j1, j2 in ops if i1 <= pos <= i2)
+        while 0 < j < len(flat) and flat[j] == flat[j - 1]:
+            j += 1  # never cut through a ghunnah or madd
+        cuts.append(max(j, cuts[-1]))
+    cuts.append(len(flat))
+    return [flat[x:y] for x, y in zip(cuts, cuts[1:])], False
 
 
 def main():

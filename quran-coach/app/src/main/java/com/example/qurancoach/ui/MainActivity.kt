@@ -18,6 +18,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import com.example.qurancoach.align.Mode
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -83,7 +85,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     /** surah == null -> auto-detect which ayah is being recited. */
-    fun start(surah: Int?, startAyah: Int) {
+    fun start(surah: Int?, startAyah: Int, mode: Mode) {
         val e = engine ?: return
         val c = corpus ?: return
         var startWord = 0
@@ -91,7 +93,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             val s = c.surahs[surah] ?: return
             startWord = s.ayahFirstWord[(startAyah - 1).coerceIn(0, s.ayahFirstWord.lastIndex)]
         }
-        e.start(viewModelScope, AudioCapture().chunks(), surah, startWord)
+        e.start(viewModelScope, AudioCapture().chunks(), surah, startWord, mode)
     }
 
     fun stop() { engine?.stop() }
@@ -130,12 +132,17 @@ fun RecitationScreen(vm: MainViewModel) {
     val ready by vm.ready.collectAsState()
     val ui by vm.ui.collectAsState()
     var surahText by remember { mutableStateOf("1") }
+    var ayahText by remember { mutableStateOf("1") }
+    var mode by remember { mutableStateOf(Mode.TAJWEED) }
     var auto by remember { mutableStateOf(true) }
     val listState = rememberLazyListState()
     val surah = vm.corpus?.surahs?.get(ui.surah)
 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) vm.start(if (auto) null else surahText.toIntOrNull(), 1)
+        if (granted) {
+            val n = surahText.toIntOrNull()
+            if (auto) vm.start(null, 1, mode) else if (n != null && n in 1..114) vm.start(n, ayahText.toIntOrNull() ?: 1, mode)
+        }
     }
 
     LaunchedEffect(ui.cursor, ui.surah) {
@@ -146,6 +153,12 @@ fun RecitationScreen(vm: MainViewModel) {
     }
 
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for ((m, label) in listOf(Mode.TAJWEED to "Tajweed & Makharij", Mode.FAST to "Fast Recitation")) {
+                if (m == mode) Button(onClick = {}) { Text(label) }
+                else OutlinedButton(enabled = !ui.listening, onClick = { mode = m }) { Text(label) }
+            }
+        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Auto-detect")
             Switch(checked = auto, onCheckedChange = { auto = it })
@@ -153,6 +166,10 @@ fun RecitationScreen(vm: MainViewModel) {
                 OutlinedTextField(
                     value = surahText, onValueChange = { surahText = it },
                     label = { Text("Surah #") }, singleLine = true, modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = ayahText, onValueChange = { ayahText = it },
+                    label = { Text("Ayah #") }, singleLine = true, modifier = Modifier.weight(1f),
                 )
             }
             Button(
@@ -166,7 +183,7 @@ fun RecitationScreen(vm: MainViewModel) {
         // Quran text is RTL; bundle a proper Uthmani font (e.g. KFGQPC Hafs / Amiri Quran) for correct marks.
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
             LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (surah != null) {
+                if (surah != null && ui.results.isNotEmpty()) { // nothing to show until an ayah is detected
                     items(surah.ayahFirstWord.size) { i ->
                         Text(
                             ayahText(surah, i, ui.results),

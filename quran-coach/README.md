@@ -1,8 +1,18 @@
 # Quran Coach: Android (Kotlin) starter
 
 On-device recitation follower: listens, finds the ayah, highlights word by word, and flags
-word-level and tajweed differences. **Not compiled or run by me.** Treat it as a well-specified
-skeleton and work through the checklist below.
+word-level and tajweed differences. ## Verification status
+
+| Part | Status |
+|---|---|
+| `LogMel.kt` (log-mel front end, incl. incremental mode) | Compiled and tested on the JVM against a numpy/librosa reference: max abs difference about 1e-5 |
+| `Align.kt` (alignment, word tracking, remarks) | Compiled and unit-tested (perfect, short madd, wrong letter, skipped word(s), ghunnah, ikhfa', qalqalah, trailing noise) |
+| `Corpus.kt`, `RecitationEngine.kt`, phrase segmenter | Compiled and run end to end with a **fake model** and synthetic audio (guided + auto-detect) |
+| `PhonemeModel.kt` (ONNX Runtime), `Audio.kt` (mic), `MainActivity.kt` (Compose) | **Not compiled or run.** Need Android + onnxruntime; reviewed by reading only |
+| `export_corpus.py`, real model output, real voices | **Not run.** Needs quran-transcript and the model files |
+
+Run the JVM tests: `jvm-tests/run.sh` (needs `kotlinc`, `java`, `pip install numpy librosa`).
+The "fake model" tests prove the plumbing, **not** the accuracy of the real model.
 
 ## Pipeline
 
@@ -50,6 +60,12 @@ mic 16 kHz ──► PhraseSegmenter (pauses) ──► LogMel (Whisper-style, i
   many sifat, idgham variants, waqf/ibtida' advice, other riwayat (the model supports Hafs and Warsh;
   this corpus is Hafs).
 - Energy-based phrase splitting is a placeholder.
+- The model authors pair the model with a speech-to-text model to decide *which words* were read, and use
+  their `imam.py` rule engine. This starter instead finds the ayah from the model's own phoneme output and
+  uses a simplified rule engine. Expect weaker results than the reference pipeline.
+- Skipping several consecutive words is only detected reliably when enough of the following phrase is heard.
+- The reference feature extractor (faster-whisper) may add a little trailing padding; a one-frame difference at
+  the end is possible. Compare against `inference.py` as described above.
 - The model's own documentation warns it can be wrong, about 4 to 9% of correct words may get a
   remark, and it must not be used to certify reciters. Keep the in-app disclaimer, and consider a
   "ask my teacher" flag for low-confidence remarks.
